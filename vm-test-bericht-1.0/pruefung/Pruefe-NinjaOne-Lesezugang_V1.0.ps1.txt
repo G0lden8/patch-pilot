@@ -1,0 +1,91 @@
+#requires -Version 5.1
+<#
+=====================================================================
+Pruefe-NinjaOne-Lesezugang V1.0 (27.11.2026)
+=====================================================================
+ZWECK
+  Zeigt den GENAUEN Grund, warum NinjaOne den Lese-Zugang im Einrichten (PowerShell 5.1)
+  mit 400 abgelehnt hat, waehrend derselbe Zugang in Update_StatusQuo Script 2 geht.
+  Es wird NICHTS eingerichtet oder geaendert. Kein Geheimnis wird angezeigt oder gespeichert.
+ABLAUF
+  Teil 1: Zugang aus Script 2 (%LOCALAPPDATA%\Update_StatusQuo\NinjaApiCredentials.dpapi, gleiches Admin-Konto)
+  Teil 2: Zugang von Hand eingeben, genau wie im Einrichten (Enter = ueberspringen)
+  Je Teil 3 Pruefungen:
+    A  Anfrage wie Einrichten bis heute (Invoke-RestMethod mit Hashtable, PowerShell 5.1)
+    B  Anfrage neu (Formular selbst kodiert, Leerzeichen am Rand entfernt)
+    C  Was PowerShell 5.1 bei A wirklich sendet (lokal abgefangen, nur ja/nein, kein Inhalt)
+  Ergebnis im Fenster und auf dem Desktop (alle Benutzer): Pruefe-NinjaOne-Lesezugang-Ergebnis.txt
+START
+  Doppelklick auf Pruefe-NinjaOne-Lesezugang.bat (fragt per UAC, gleiches Konto wie Script 2)
+=====================================================================
+#>
+$ErrorActionPreference = 'Stop'
+$Out = Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'Pruefe-NinjaOne-Lesezugang-Ergebnis.txt'
+$Url = 'https://eu.ninjarmm.com/ws/oauth/token'
+function W([string]$t) { Write-Host $t; Add-Content -LiteralPath $Out -Value $t -Encoding UTF8 }
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+Set-Content -LiteralPath $Out -Value ('Pruefung {0} | PowerShell {1} {2} | Konto {3}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $PSVersionTable.PSVersion, $PSVersionTable.PSEdition, [Security.Principal.WindowsIdentity]::GetCurrent().Name) -Encoding UTF8
+Write-Host (Get-Content $Out)
+
+function Reason($e) {
+    $c = 0; try { $c = [int]$e.Exception.Response.StatusCode } catch { }
+    $b = ''; try { $b = [string]$e.ErrorDetails.Message } catch { }
+    if (-not $b) { try { $s = $e.Exception.Response.GetResponseStream(); $s.Position = 0; $b = (New-Object IO.StreamReader($s)).ReadToEnd() } catch { } }
+    if ($b.Length -gt 300) { $b = $b.Substring(0, 300) }
+    return ('HTTP {0} | Antwort NinjaOne: {1}' -f $c, $(if ($b) { $b } else { '(leer) ' + $e.Exception.Message }))
+}
+function Describe([string]$Name, [string]$v) {
+    $f = @()
+    if ($v -ne $v.Trim()) { $f += 'Leerzeichen/Umbruch am Rand' }
+    if ($v -match '[\x00-\x1F]') { $f += ('Steuerzeichen (Code {0})' -f (($v.ToCharArray() | Where-Object { [int]$_ -lt 32 } | ForEach-Object { [int]$_ }) -join ',')) }
+    if ($v -match '[+&=%#?/ ]') { $f += 'Zeichen, die im Formular kodiert werden muessen (+ & = % # ? / Leerzeichen)' }
+    if ($v -match '[^\x20-\x7E]') { $f += 'Nicht-ASCII-Zeichen' }
+    W ('  {0}: {1} Zeichen{2}' -f $Name, $v.Length, $(if ($f) { ', ' + ($f -join ', ') } else { ', unauffaellig' }))
+}
+function Test-Access([string]$Label, [string]$Id, [string]$Sec) {
+    W ''; W ("=== $Label ===")
+    Describe 'Client-ID' $Id; Describe 'Clientschluessel' $Sec
+    # A: genau wie Einrichten bis heute (Konsole-Daten.ps1 Get-PPKToken, Stand Bericht 1.0 erste Lieferung)
+    $body = @{ grant_type = 'client_credentials'; client_id = $Id; client_secret = $Sec; scope = 'monitoring' }
+    try { $r = Invoke-RestMethod -Method Post -Uri $Url -Body $body -ContentType 'application/x-www-form-urlencoded' -UseBasicParsing; W ('  A wie Einrichten bisher: OK, Token erhalten (gueltig {0} s)' -f $r.expires_in) }
+    catch { W ('  A wie Einrichten bisher: ABGELEHNT ' + (Reason $_)) }
+    # B: neu, selbst kodiert + Trim
+    $enc = { param($t) [uri]::EscapeDataString(([string]$t).Trim()) }
+    $s = 'grant_type=client_credentials&client_id=' + (& $enc $Id) + '&client_secret=' + (& $enc $Sec) + '&scope=monitoring'
+    try { $r = Invoke-RestMethod -Method Post -Uri $Url -Body $s -ContentType 'application/x-www-form-urlencoded' -UseBasicParsing; W ('  B neu (kodiert, getrimmt): OK, Token erhalten (gueltig {0} s)' -f $r.expires_in) }
+    catch { W ('  B neu (kodiert, getrimmt): ABGELEHNT ' + (Reason $_)) }
+    # C: was sendet PowerShell 5.1 bei A? Lokal abfangen und mit korrekt kodiertem Formular vergleichen
+    try {
+        $l = New-Object Net.HttpListener; $l.Prefixes.Add('http://127.0.0.1:18091/'); $l.Start()
+        $ar = $l.BeginGetContext($null, $null)
+        try { [void](Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:18091/' -Body $body -ContentType 'application/x-www-form-urlencoded' -UseBasicParsing -TimeoutSec 5) } catch { }
+        if ($ar.AsyncWaitHandle.WaitOne(3000)) {
+            $ctx = $l.EndGetContext($ar); $got = (New-Object IO.StreamReader($ctx.Request.InputStream)).ReadToEnd(); $ctx.Response.Close()
+            $sentSec = ($got -split '&' | Where-Object { $_ -like 'client_secret=*' }) -replace '^client_secret=', ''
+            $okEnc = ($sentSec -eq [uri]::EscapeDataString($Sec)) -or ($sentSec -eq [Net.WebUtility]::UrlEncode($Sec))
+            W ('  C PowerShell 5.1 sendet den Clientschluessel: {0}' -f $(if ($sentSec -eq $Sec -and $Sec -match '[+&=%#?/ ]') { 'UNKODIERT (Sonderzeichen kommen bei NinjaOne verfaelscht an)' } elseif ($okEnc) { 'korrekt kodiert' } else { 'anders kodiert' }))
+        } else { W '  C: nicht abgefangen' }
+        $l.Stop()
+    } catch { W ('  C: nicht pruefbar (' + $_.Exception.Message + ')') }
+}
+
+# Teil 1: Zugang aus Script 2
+$sq = Join-Path $env:LOCALAPPDATA 'Update_StatusQuo\NinjaApiCredentials.dpapi'
+if (Test-Path -LiteralPath $sq) {
+    try {
+        $j = Get-Content -LiteralPath $sq -Raw | ConvertFrom-Json
+        $p = (New-Object Management.Automation.PSCredential('x', ([string]$j.ClientSecret | ConvertTo-SecureString))).GetNetworkCredential().Password
+        Test-Access 'Teil 1: Zugang aus Script 2 (gespeichert)' ([string]$j.ClientId) $p; $p = $null
+    } catch { W ''; W ('Teil 1: Script-2-Zugang nicht lesbar: ' + $_.Exception.Message) }
+} else { W ''; W ('Teil 1: kein gespeicherter Script-2-Zugang fuer dieses Konto (' + $sq + ')') }
+
+# Teil 2: von Hand, genau wie im Einrichten
+Write-Host ''
+$id = (Read-Host 'Teil 2: Client-ID von Hand eingeben wie im Einrichten (Enter = ueberspringen)').Trim()
+if ($id) {
+    $ss = Read-Host 'Clientschluessel (so einfuegen wie im Einrichten)' -AsSecureString
+    $p = (New-Object Management.Automation.PSCredential('x', $ss)).GetNetworkCredential().Password
+    Test-Access 'Teil 2: Zugang von Hand eingegeben' $id $p; $p = $null
+} else { W ''; W 'Teil 2: uebersprungen' }
+W ''; W ('Ergebnis gespeichert: ' + $Out)
+Read-Host 'Enter zum Schliessen'

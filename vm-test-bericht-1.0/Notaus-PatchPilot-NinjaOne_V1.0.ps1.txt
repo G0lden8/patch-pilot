@@ -1,0 +1,93 @@
+#requires -Version 5.1
+<#
+=====================================================================
+Notaus-PatchPilot-NinjaOne V1.0  (Notaus fuer einen PC, aus NinjaOne oder der Patch Pilot Konsole)
+=====================================================================
+ZWECK (Buddy 24.11.)
+  Stoppt den laufenden Patch-Pilot-Updatelauf EINMALIG. Ruft dafuer das Notaus von Patch Pilot
+  auf dem PC auf (C:\Fernwartung\PatchPilot\Notaus.ps1). Danach geht es am naechsten
+  Patch-Freitag weiter, die Aufgaben bleiben aktiv, nichts muss aufgehoben werden.
+  Anschliessend meldet Patch Pilot (ab 0.20.2) seinen Stand sofort ins Feld updateStatusQuoData,
+  damit die Konsole den Notaus gleich sieht.
+
+NINJAONE
+  Bibliothek -> Automatisierung -> neues Skript, Sprache PowerShell, Ausfuehren als System.
+  Keine Parameter. Start: Geraet -> Ausfuehren -> Automatisierung -> Skript, oder Notaus-Knopf
+  der Patch Pilot Konsole (ab 0.2.0).
+
+NUR AB PATCH PILOT 0.10.24 / 0.20.2
+  Aeltere Versionen deaktivieren beim Notaus alle Aufgaben dauerhaft (bis Notaus-Aufheben.bat).
+  Das passt nicht zu "nur einmalig stoppen". Bei aelteren Versionen macht dieses Skript darum
+  nichts (Code 5) und sagt, was zu tun ist (Patch Pilot aktualisieren oder Notaus.bat am PC).
+
+AUSGABE
+  Textzeilen in der NinjaOne-Ausgabe (Zeilen des Notaus-Logs). Keine Benutzer- oder Rechnernamen.
+
+EXITCODES
+  0 = Notaus ausgefuehrt
+  1 = nicht als System/Administrator gestartet
+  3 = Notaus meldet Fehler (Details in den Zeilen darueber)
+  4 = Patch Pilot nicht installiert
+  5 = Patch-Pilot-Version zu alt fuer diesen Notaus (vor 0.10.24 bzw. 0.20.2), nichts getan
+=====================================================================
+#>
+$ErrorActionPreference = 'Stop'
+$Root = 'C:\Fernwartung\PatchPilot'
+function Say([string]$Msg) { Write-Output ('{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Msg) }
+
+$id = [Security.Principal.WindowsIdentity]::GetCurrent()
+if (-not (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Say 'FEHLER: Bitte in NinjaOne als "System" ausfuehren. (Code 1)'
+    exit 1
+}
+$notaus = Join-Path $Root 'Notaus.ps1'
+if (-not (Test-Path -LiteralPath $notaus)) { Say 'Patch Pilot ist auf diesem PC nicht installiert. Nichts zu tun. (Code 4)'; exit 4 }
+
+# Version aus der Versionsdatei "Version x.y.z"
+$verText = ''
+$vf = @(Get-ChildItem -LiteralPath $Root -Filter 'Version *' -File -ErrorAction SilentlyContinue | Select-Object -First 1)
+if ($vf.Count -gt 0) { $verText = $vf[0].Name.Substring(8) }
+$ver = $null
+try { $ver = [version]$verText } catch { $ver = $null }
+$okVer = $false
+if ($ver) {
+    if ($ver.Major -eq 0 -and $ver.Minor -eq 10 -and $ver.Build -ge 24) { $okVer = $true }
+    if ($ver.Major -eq 0 -and $ver.Minor -ge 20 -and $ver -ge [version]'0.20.2') { $okVer = $true }
+    if ($ver.Major -ge 1) { $okVer = $true }
+}
+if (-not $okVer) {
+    Say ("Patch Pilot " + $(if ($verText) { $verText } else { '(Version unbekannt)' }) + ": dieser Notaus braucht 0.10.24 oder 0.20.2.")
+    Say 'Aeltere Versionen schalten beim Notaus alle Aufgaben dauerhaft ab. Darum wurde nichts getan.'
+    Say 'Abhilfe: Patch Pilot aktualisieren, oder im Notfall am PC Notaus.bat starten (danach Notaus-Aufheben.bat). (Code 5)'
+    exit 5
+}
+
+Say "Notaus wird ausgefuehrt (Patch Pilot $verText) ..."
+$sysDir = 'System32'
+if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { $sysDir = 'Sysnative' }   # 64-Bit-PowerShell erzwingen
+$ps = Join-Path $env:SystemRoot ($sysDir + '\WindowsPowerShell\v1.0\powershell.exe')
+$out = & $ps -NoProfile -ExecutionPolicy Bypass -File $notaus -Root $Root 2>&1
+$rc = $LASTEXITCODE
+foreach ($l in @($out)) { $t = [string]$l; if ($t) { Write-Output $t } }
+$rcText = switch ($rc) { 0 { 'erledigt' } 1 { 'nicht als Administrator gestartet' } 3 { 'erledigt, aber mindestens ein Schritt ist fehlgeschlagen' } default { 'unbekannt' } }
+Say ("Notaus Exitcode: {0} = {1}" -f $rc, $rcText)
+
+# Stand sofort an NinjaOne melden (Patch Pilot ab 0.20.2). Fehler halten nichts auf.
+$status = Join-Path $Root 'Update-Status.ps1'
+if (Test-Path -LiteralPath $status) {
+    try {
+        $p = Start-Process -FilePath $ps -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $status), '-Trigger', '"NinjaOne Notaus"', '-Code', '0') -PassThru -WindowStyle Hidden
+        $null = $p.Handle
+        if ($p.WaitForExit(180000)) {
+            $src = switch ($p.ExitCode) { 0 { 'Stand an NinjaOne gemeldet (Feld updateStatusQuoData).' } 2 { 'kein NinjaOne-Agent gefunden.' } 4 { 'Statusmeldung lief gerade schon.' } default { 'Statusmeldung nicht geschrieben (Details im Patch-Pilot-Log).' } }
+            Say $src
+        } else {
+            try { & (Join-Path $env:SystemRoot 'System32\taskkill.exe') /PID $p.Id /T /F | Out-Null } catch { }
+            Say 'Statusmeldung nach 3 Minuten abgebrochen. Der Notaus ist trotzdem erledigt.'
+        }
+    } catch { Say ('Statusmeldung nicht startbar: ' + $_.Exception.Message) }
+}
+if ($rc -eq 0) { Say 'Ergebnis: Notaus ausgefuehrt. Naechster Updatelauf am naechsten Patch-Freitag. (Code 0)'; exit 0 }
+if ($rc -eq 1) { Say 'Ergebnis: keine Administratorrechte. (Code 1)'; exit 1 }
+Say 'Ergebnis: Notaus mit Fehlern, bitte erneut ausfuehren. (Code 3)'
+exit 3
